@@ -1,1 +1,1 @@
-# HeadNet
+# Biometric Fidelity Visual Restoration (BFVR)
