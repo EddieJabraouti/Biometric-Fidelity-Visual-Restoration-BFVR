@@ -19,7 +19,7 @@ The Siamese approach uses one shared encoder. The input is a batch of aligned 64
 
 The loss averages squared differences at corresponding channels and grid sites over all ten view pairs. The implementation computes this exactly as 2K/(K−1) times the mean squared deviation from the K-view average. The same variance and covariance penalties as the earlier teacher model apply to the per-source average representation. This rewards diversity between observations without rewarding differences between camera simulations of one observation.
 
-Training uses 18,086 LaPa faces for four epochs and 95,192 video frames for one epoch in separate runs. Encoder initialization, optimizer, learning-rate schedule and source batch size (128) match the earlier runs. View sampling uses seed 529.
+Training uses 18,086 LaPa faces for four epochs and 95,192 video frames for one epoch.
 
 
 ### Camera quality checks
