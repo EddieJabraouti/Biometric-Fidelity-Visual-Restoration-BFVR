@@ -1,0 +1,6 @@
+torch-directml==0.2.5.dev240914
+torch==2.4.1
+numpy==1.26.4
+opencv-python-headless==4.11.0.86
+Pillow==13.0.0
+scipy==1.17.1

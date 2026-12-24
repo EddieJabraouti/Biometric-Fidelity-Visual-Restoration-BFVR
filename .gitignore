@@ -1,0 +1,9 @@
+data/
+AGENTS.md
+SPECIFIED_CONTEXT.md
+/BFVR_NOTES.md
+/.venv/
+/artifacts/
+__pycache__/
+/.venv-dml/
+docs/
