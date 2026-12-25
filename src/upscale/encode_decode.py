@@ -13,11 +13,13 @@ from torch import nn
 from src.criterion.benchmark import (
     position_loss, spatial_code, ocular_loss, latent_checks, paired_summary,
     motion_scores, compare_motion, representation_loss, separation_ratios, siamese_loss,
-    match_candidates, group_profile,
+    match_candidates, group_profile, probe_features, probe_report, reverse_gradient, paired_motion_report,
+    group_dro_loss, worst_condition, view_dependence,
 )
 from src.preprocessing.clean_process import (
     OUT, CHALLENGES, batch, corrupt, eligible_indices, files, native_bands,
     paired_views, prepare, quantize, read, eye_mask, local_shift, camera_pair, siamese_views, challenge,
+    probe_view, PROBE_CASES,
 )
 
 
@@ -52,6 +54,17 @@ class EyeEncoder(nn.Module):
         return spatial_code(self.net(x))
 
 
+class SplitEncoder(EyeEncoder):
+    """Shared first two convolutions and independent spatial projections."""
+    def __init__(self):
+        super().__init__()
+        self.environment = nn.Conv2d(24,16,3,padding=1)
+
+    def both(self,x):
+        trunk = self.net[:-1](x)
+        return spatial_code(self.net[-1](trunk)),self.environment(trunk)
+
+
 class EyeRepresentation(nn.Module):
     def __init__(self):
         super().__init__()
@@ -65,7 +78,9 @@ class EyeRepresentation(nn.Module):
         return z,.5+.2*self.decoder(z)
 
 
-def train_latent(dataset,device,pure=False,siamese=False):
+def train_latent(dataset,device,method="latent"):
+    pure,adversarial,dro,split = (method==k for k in ("pure","adversarial","dro","split"))
+    siamese = method in ("siamese","adversarial","dro","split")
     paths = files(dataset,"train")
     images = torch.cat([read(p) for p in paths]).permute(0,3,1,2)
     if not (pure or siamese):
@@ -73,12 +88,18 @@ def train_latent(dataset,device,pure=False,siamese=False):
     torch.manual_seed(935)
     rng = torch.Generator().manual_seed(935)
     epochs = 4 if dataset=="lapa" else 1
-    initial = EyeEncoder() if pure or siamese else EyeRepresentation()
+    initial = SplitEncoder() if split else EyeEncoder() if pure or siamese else EyeRepresentation()
     if not siamese:
         teacher = copy.deepcopy(initial if pure else initial.encoder).to(device).requires_grad_(False).eval()
     augment = torch.Generator().manual_seed(529)
     runs = {}
-    names = ("siamese",) if siamese else (("pure",) if pure else ("reconstruction","latent"))
+    names = (method,) if pure or siamese else ("reconstruction","latent")
+    if dro:
+        log_weights = torch.zeros(len(CHALLENGES))
+    if adversarial or split:
+        head = nn.Sequential(nn.BatchNorm1d(320),nn.Linear(320,96),nn.ReLU(),
+                             nn.Linear(96,len(CHALLENGES)+1))
+        head_opt = torch.optim.Adam(head.parameters(),lr=.002)
     for name in names:
         model = copy.deepcopy(initial).to(device)
         opt = torch.optim.Adam(model.parameters(),lr=.002,foreach=False)
@@ -91,7 +112,11 @@ def train_latent(dataset,device,pure=False,siamese=False):
             x = images[ids].float()/255
             if not (pure or siamese):
                 target = details[ids].float().to(device)/255
-            if siamese:
+            if adversarial or dro or split:
+                views,labels = zip(*siamese_views(x,augment,labeled=True))
+                inputs = torch.cat([eye_input(v) for v in views]).to(device)
+                labels = torch.cat(labels)
+            elif siamese:
                 inputs = torch.cat([eye_input(v) for v in siamese_views(x,augment)]).to(device)
             else:
                 z_target = teacher(eye_input(x).to(device))
@@ -101,8 +126,26 @@ def train_latent(dataset,device,pure=False,siamese=False):
             losses = []
             for name,(model,opt,scheduler) in runs.items():
                 if siamese:
-                    features = model(inputs)
-                    loss = siamese_loss(features.reshape(-1,len(ids),*features.shape[1:]))
+                    if split:
+                        features,env = model.both(inputs)
+                    else:
+                        features = model(inputs)
+                    maps = features.reshape(-1,len(ids),*features.shape[1:])
+                    loss = group_dro_loss(maps,labels,log_weights) if dro else siamese_loss(maps)
+                    if split:
+                        head_opt.zero_grad(set_to_none=True)
+                        eye_stats,env_stats = probe_features(features.cpu()),probe_features(env.cpu())
+                        logits = head(env_stats)
+                        environment = nn.functional.cross_entropy(logits,labels)
+                        dependence = view_dependence(eye_stats,env_stats,len(ids))
+                        loss = loss.cpu()+.02*environment+.5*dependence
+                    elif adversarial:
+                        strength = .02*min(1.,4*scheduler.last_epoch/scheduler.T_max)
+                        head_opt.zero_grad(set_to_none=True)
+                        logits = head(probe_features(reverse_gradient(features.cpu(),strength)))
+                        environment = nn.functional.cross_entropy(logits,labels)
+                        # Keep the head on CPU for DirectML backward compatibility.
+                        loss = loss.cpu()+environment
                 elif pure:
                     loss = representation_loss(model(noisy),z_target,mask)
                 else:
@@ -110,6 +153,8 @@ def train_latent(dataset,device,pure=False,siamese=False):
                     loss = ocular_loss(y,target,z,z_target if name=="latent" else None,mask)
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
+                if adversarial or split:
+                    head_opt.step()
                 opt.step()
                 scheduler.step()
                 losses.append(loss.item())
@@ -117,6 +162,11 @@ def train_latent(dataset,device,pure=False,siamese=False):
                 raise ValueError("Nonfinite training loss")
             if i%100==0:
                 print(dataset,epoch,i,losses,flush=True)
+                if dro:
+                    print("weights",log_weights.exp().tolist(),flush=True)
+                if adversarial or split:
+                    print("head",environment.item(),"accuracy",
+                          (logits.argmax(1)==labels).float().mean().item(),flush=True)
             if siamese:
                 continue
             with torch.no_grad():
@@ -126,13 +176,16 @@ def train_latent(dataset,device,pure=False,siamese=False):
     for name,(model,_,_) in runs.items():
         torch.save({k:v.detach().cpu() for k,v in model.state_dict().items()},
                    OUT/f"{dataset}_{name}_eye.pt")
+    if dro:
+        weights = dict(zip(CHALLENGES,log_weights.exp().tolist()))
+        (OUT/f"{dataset}_dro_weights.json").write_text(json.dumps(weights,indent=2,allow_nan=False))
     if not siamese:
         torch.save({k:v.detach().cpu() for k,v in teacher.state_dict().items()},
                    OUT/f"{dataset}_{'pure_teacher' if pure else 'teacher'}_eye.pt")
 
 
 def load_eyes(dataset,name,device):
-    model = EyeEncoder() if name in ("pure","siamese") else EyeRepresentation()
+    model = SplitEncoder() if name=="split" else EyeEncoder() if name in ("pure","siamese","adversarial","dro") else EyeRepresentation()
     state = torch.load(OUT/f"{dataset}_{name}_eye.pt",map_location="cpu",weights_only=True)
     model.load_state_dict(state)
     return model.to(device).eval()
@@ -142,6 +195,8 @@ def load_eyes(dataset,name,device):
 def evaluate_latent(dataset,device,standalone=None):
     models = ({standalone:load_eyes(dataset,standalone,device)} if standalone else
               {k:load_eyes(dataset,k,device).encoder for k in ("reconstruction","latent")})
+    if standalone=="split":
+        models["environment"] = lambda x: models["split"].both(x)[1]
     rows = {}
     def add(key,values):
         rows.setdefault(key,[]).append(np.asarray(values))
@@ -170,22 +225,28 @@ def evaluate_latent(dataset,device,standalone=None):
     groups = data["groups"]
     prefix = f"{dataset}_{standalone or 'latent'}_checks"
     np.savez(OUT/f"{prefix}.npz",**data)
+    reference = "siamese" if standalone in ("adversarial","dro","split") else "latent"
     if standalone:
-        with np.load(OUT/f"{dataset}_latent_checks.npz") as previous:
+        with np.load(OUT/f"{dataset}_{reference}_checks.npz") as previous:
             if any(not np.array_equal(data[k],previous[k]) for k in ("groups","cases")):
                 raise ValueError("Different evaluation groups or noise conditions")
-            data.update({k:previous[k] for k in previous if k.startswith("latent_")})
-    names = ("latent",standalone) if standalone else ("reconstruction","latent")
+            data.update({k:previous[k] for k in previous if k.startswith(reference+"_")})
+    names = (reference,standalone) if standalone else ("reconstruction","latent")
     def summarize(a,b,g):
         stats = paired_summary(a,b,g)
         if standalone:
             stats[standalone] = stats.pop("latent")
-            stats["hybrid"] = stats.pop("control")
+            stats["hybrid" if reference=="latent" else reference] = stats.pop("control")
         return stats
     report = {}
     for k in ("pair","different","retrieval","shift"):
         report[k] = summarize(*(data[name+"_"+k] for name in names),groups)
         print(k,report[k],flush=True)
+    if reference=="siamese":
+        report["relative_distance"] = {k:report["pair"][k]/report["different"][k] for k in names}
+        report["retrieval_p10"] = {k:group_profile(data[k+"_retrieval"],groups)["p10"] for k in names}
+    if standalone=="split":
+        report["environment_retrieval"] = group_profile(data["environment_retrieval"],groups)
     for j,condition in enumerate(CHALLENGES):
         a,b = np.where(data["cases"]==j)
         distances = [np.stack([data[name+"_clean_a"],data[name+"_clean_b"]],1)[a,b]
@@ -303,7 +364,7 @@ def position_examples(dataset):
 
 @torch.no_grad()
 def evaluate_motion(dataset,device,mode="motion"):
-    if mode in ("pure","siamese"):
+    if mode in ("pure","siamese","adversarial","dro","split"):
         models = [load_eyes(dataset,mode,device)]
     elif mode=="pixels":
         models = [nn.Identity()]
@@ -344,6 +405,10 @@ def evaluate_motion(dataset,device,mode="motion"):
     if not all(np.isfinite(x).all() for x in data.values()):
         raise ValueError("Nonfinite motion results")
     np.savez(OUT/f"{prefix}.npz",groups=groups,**data)
+    if mode in ("adversarial","dro","split"):
+        with np.load(OUT/f"{dataset}_siamese.npz") as control:
+            comparison = paired_motion_report(control,dict(groups=groups,**data),mode)
+        (OUT/f"{prefix}_comparison.json").write_text(json.dumps(comparison,indent=2,allow_nan=False))
     report = {}
     _,idx = np.unique(groups,return_inverse=True)
     counts = np.bincount(idx)
@@ -362,11 +427,13 @@ def evaluate_motion(dataset,device,mode="motion"):
 
 
 @torch.no_grad()
-def evaluate_conditions(dataset,device):
+def evaluate_conditions(dataset,device,method=None):
     """Same source, distractors and unperturbed gallery for all acquisition effects."""
     torch.set_num_threads(2)
-    models = {k:load_eyes(dataset,k,device) for k in ("pure","siamese")}
-    models["hybrid"] = load_eyes(dataset,"latent",device).encoder
+    names = ("siamese",method) if method else ("pure","siamese")
+    models = {k:load_eyes(dataset,k,device) for k in names}
+    if not method:
+        models["hybrid"] = load_eyes(dataset,"latent",device).encoder
     groups,rows = [],{}
     for i,path in enumerate(files(dataset,"test")):
         ids = eligible_indices(path)
@@ -390,23 +457,135 @@ def evaluate_conditions(dataset,device):
                 if not torch.isfinite(scores["pair"]).all():
                     raise ValueError("Nonfinite features")
                 rows.setdefault(k+"_"+case,[]).append(scores["retrieval"].numpy())
+                if method:
+                    for metric in ("pair","different"):
+                        rows.setdefault(k+"_"+case+"_"+metric,[]).append(scores[metric].numpy())
         if i%5==0:
             print(dataset,i,flush=True)
     data = {k:np.concatenate(v) for k,v in rows.items()}
     report = {}
-    for case in CHALLENGES:
+    for k in models:
+        data[k+"_passed_all"] = np.stack([data[k+"_"+case] for case in CHALLENGES]).min(0)
+    for case in (*CHALLENGES,"passed_all"):
         scores = {k:data[k+"_"+case] for k in models}
         cell = {k:group_profile(v,groups) for k,v in scores.items()}
-        for k in ("pure","hybrid"):
-            stats = paired_summary(scores[k],scores["siamese"],groups)
-            cell["siamese_minus_"+k] = dict(change=stats["change"],ci=stats["ci"])
+        if method and case!="passed_all":
+            for k in models:
+                pair,other = [group_profile(data[k+"_"+case+"_"+m],groups)["mean"]
+                              for m in ("pair","different")]
+                cell[k]["relative_distance"] = pair/other
+        candidate = method or "siamese"
+        for k in models:
+            if k!=candidate:
+                stats = paired_summary(scores[k],scores[candidate],groups)
+                cell[candidate+"_minus_"+k] = dict(change=stats["change"],ci=stats["ci"])
         report[case] = cell
         print(case,{k:round(cell[k]["mean"],4) for k in models})
-    for k in models:
-        passed = np.stack([data[k+"_"+case] for case in CHALLENGES]).min(0)
-        report.setdefault("passed_all",{})[k] = group_profile(passed,groups)
-    np.savez(OUT/f"{dataset}_conditions.npz",groups=groups,**data)
-    (OUT/f"{dataset}_conditions.json").write_text(json.dumps(report,indent=2,allow_nan=False))
+    prefix = dataset+(f"_{method}_conditions" if method else "_conditions")
+    if method:
+        report["worst"] = worst_condition(data,groups,CHALLENGES,method)
+    np.savez(OUT/f"{prefix}.npz",groups=groups,**data)
+    (OUT/f"{prefix}.json").write_text(json.dumps(report,indent=2,allow_nan=False))
+
+
+@torch.no_grad()
+def probe_batches(dataset,split,encoder,device,include_pixels=True):
+    """Emit both descriptors for each trial without fitting on test observations."""
+    seed = 85000 if split=="train" else 100000000
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for i,path in enumerate(files(dataset,split)):
+            with np.load(path) as cache:
+                ids = eligible_indices(path) if split=="test" else slice(None)
+                x = torch.from_numpy(cache["image"][ids]).permute(0,3,1,2)
+                groups = cache["group"][ids] if dataset=="lapa" else np.repeat(path.stem,len(x))
+            for start in range(0,len(x),256):
+                source = x[start:start+256].float()/255
+                jobs = [pool.submit(probe_view,source,case,seed+idx)
+                        for idx,case in enumerate(PROBE_CASES)]
+                seed += len(jobs)
+                for j,job in enumerate(jobs):
+                    view,level = job.result()
+                    band = eye_input(view)
+                    if isinstance(encoder,SplitEncoder):
+                        pair = torch.stack([probe_features(z.cpu()) for z in encoder.both(band.to(device))],1)
+                    else:
+                        z = encoder(band.to(device)).cpu()
+                        pair = (torch.stack([probe_features(band),probe_features(z)],1)
+                                if include_pixels else probe_features(z)[:,None])
+                    if not torch.isfinite(pair).all():
+                        raise ValueError("Invalid probe input")
+                    yield pair,3*j+level,groups[start:start+len(source)]
+            if i%5==0:
+                print(dataset,split,i,flush=True)
+
+
+def run_probe(dataset,device,method="siamese"):
+    torch.set_num_threads(2)
+    names = {"adversarial":("adversarial",),"siamese":("pixels","siamese"),
+             "split":("split","environment")}[method]
+    encoder = load_eyes(dataset,method,device).requires_grad_(False)
+    before = {k:v.cpu().clone() for k,v in encoder.state_dict().items()}
+    features,labels = [],[]
+    for pair,y,_ in probe_batches(dataset,"train",encoder,device,method=="siamese"):
+        features.append(pair.half())
+        labels.append(y)
+    x,y = torch.cat(features),torch.cat(labels)
+    del features,labels
+    print(dataset,len(y),"training trials",flush=True)
+    probes = []
+    for j,name in enumerate(names):
+        torch.manual_seed(356)
+        values = x[:,j].float()
+        std,mean = torch.std_mean(values,0)
+        std = std.clamp_min(1e-4)
+        values.sub_(mean).div_(std)
+        model = nn.Sequential(nn.Linear(values.shape[1],96),nn.ReLU(),nn.Linear(96,len(PROBE_CASES)*3))
+        opt = torch.optim.Adam(model.parameters(),lr=.003)
+        for epoch in range(10):
+            for ids in torch.randperm(len(y)).split(1024):
+                loss = nn.functional.cross_entropy(model(values[ids]),y[ids])
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                opt.step()
+            if not torch.isfinite(loss):
+                raise ValueError("Nonfinite probe loss")
+        print(dataset,name,loss.item(),flush=True)
+        probes.append((model.eval().requires_grad_(False),mean,std))
+        torch.save(dict(weights=model.state_dict(),mean=mean,std=std),
+                   OUT/f"{dataset}_probe_{name}.pt")
+        del values
+    del x,y
+    scores,labels,groups = [],[],[]
+    for pair,y,g in probe_batches(dataset,"test",encoder,device,method=="siamese"):
+        scores.append(torch.stack([model((pair[:,j].half().float()-mean)/std)
+                                  for j,(model,mean,std) in enumerate(probes)],1))
+        labels.append(y)
+        groups.append(g)
+    if any(not torch.equal(before[k],v.cpu()) for k,v in encoder.state_dict().items()):
+        raise ValueError("Encoder changed during probe")
+    logits = torch.cat(scores)
+    if not torch.isfinite(logits).all():
+        raise ValueError("Invalid probe scores")
+    y,groups = torch.cat(labels).numpy(),np.concatenate(groups)
+    prefix = dataset+"_probe"
+    if method!="siamese":
+        with np.load(OUT/f"{prefix}.npz") as control:
+            if any(not np.array_equal(control[k],v) for k,v in
+                   (("labels",y),("groups",groups),("cases",PROBE_CASES))):
+                raise ValueError("Different trials in paired probes")
+            reference = torch.from_numpy(control["logits"][:,1:])
+        prefix = dataset+"_"+method+"_probe"
+        paired = torch.cat([reference,logits[:,:1]],dim=1)
+        result = probe_report(paired.numpy(),y,groups,PROBE_CASES,("siamese",method))
+        if method=="split":
+            result["branch_comparison"] = probe_report(logits.numpy(),y,groups,PROBE_CASES,names)
+            logits = torch.cat([reference,logits],dim=1)
+        else:
+            logits = paired
+        (OUT/f"{prefix}.json").write_text(json.dumps(result,indent=2,allow_nan=False))
+        print(result["original_types"],result["severity"],flush=True)
+    np.savez(OUT/f"{prefix}.npz",logits=logits.numpy(),labels=y,groups=groups,cases=PROBE_CASES)
+    print(dataset,len(logits),"test trials",flush=True)
 
 
 def main():
@@ -414,7 +593,10 @@ def main():
     parser.add_argument("action",choices=("prepare","train","examples","train-latent","train-pure",
         "evaluate-latent","evaluate-motion","evaluate-pixels","compare-motion","motion-pure",
         "evaluate-pure","compare-pure","train-siamese","evaluate-siamese","motion-siamese",
-        "compare-siamese","conditions"))
+        "compare-siamese","conditions","probe","score-probe","train-adversarial",
+        "evaluate-adversarial","motion-adversarial","probe-adversarial","train-dro",
+        "evaluate-dro","motion-dro","conditions-dro","train-split","evaluate-split",
+        "motion-split","conditions-split","probe-split"))
     parser.add_argument("--dataset",choices=("lapa","vw","both"),default="both")
     parser.add_argument("--device",choices=("cpu","dml"),default="cpu")
     args = parser.parse_args()
@@ -424,20 +606,27 @@ def main():
     for dataset in (("lapa","vw") if args.dataset=="both" else (args.dataset,)):
         if args.action=="prepare":
             prepare(dataset)
-        elif args.action in ("train-latent","train-pure","train-siamese"):
-            train_latent(dataset,device_for(args.device),pure=args.action=="train-pure",
-                         siamese=args.action=="train-siamese")
-        elif args.action in ("evaluate-latent","evaluate-pure","evaluate-siamese"):
+        elif args.action.startswith("probe"):
+            run_probe(dataset,device_for(args.device),method=args.action.partition("-")[2] or "siamese")
+        elif args.action=="score-probe":
+            with np.load(OUT/f"{dataset}_probe.npz") as trial:
+                result = probe_report(**trial)
+            (OUT/f"{dataset}_probe.json").write_text(json.dumps(result,indent=2,allow_nan=False))
+            for name in ("original_types","type","severity","known_type_severity","joint"):
+                print(dataset,name,result[name])
+        elif args.action.startswith("train-"):
+            train_latent(dataset,device_for(args.device),method=args.action.split("-")[1])
+        elif args.action.startswith("evaluate-") and args.action not in ("evaluate-motion","evaluate-pixels"):
             name = args.action.split("-")[1]
             evaluate_latent(dataset,device_for(args.device),None if name=="latent" else name)
         elif args.action=="evaluate-motion":
             evaluate_motion(dataset,device_for(args.device))
         elif args.action=="evaluate-pixels":
             evaluate_motion(dataset,torch.device("cpu"),"pixels")
-        elif args.action in ("motion-pure","motion-siamese"):
+        elif args.action.startswith("motion-"):
             evaluate_motion(dataset,device_for(args.device),args.action.split("-")[1])
-        elif args.action=="conditions":
-            evaluate_conditions(dataset,device_for(args.device))
+        elif args.action.startswith("conditions"):
+            evaluate_conditions(dataset,device_for(args.device),method=args.action.partition("-")[2])
         elif args.action=="compare-siamese":
             with (np.load(OUT/f"{dataset}_motion.npz") as a,np.load(OUT/f"{dataset}_pixels.npz") as b,
                   np.load(OUT/f"{dataset}_pure.npz") as c,np.load(OUT/f"{dataset}_siamese.npz") as d):

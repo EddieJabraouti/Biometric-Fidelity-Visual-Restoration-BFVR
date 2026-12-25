@@ -220,38 +220,49 @@ def quantize(x):
     return (x.clamp(0,1)*255).round()/255
 
 
-def corrupt(x,case,g,training=False):
+def corrupt(x,case,g,training=False,level=None):
     """Synthetic camera approximations. Exposure and photon counts are simulation parameters."""
     def draw(lo,hi,fixed):
         return lo+(hi-lo)*torch.rand((len(x),1,1,1),generator=g) if training else fixed
+    def setting(default,values):
+        return default if level is None else values[level]
     def noise():
         return torch.randn(x.shape,generator=g)
     if case=="clean":
         return x
     if case=="gaussian":
-        return quantize(x+noise()*draw(5,27,20)/255)
+        return quantize(x+noise()*draw(5,27,setting(20,(7,16,27)))/255)
     if case=="motion":
-        return quantize(F.avg_pool2d(x,(1,7),1,(0,3),count_include_pad=False))
+        width = setting(7,(3,5,7))
+        return quantize(F.avg_pool2d(x,(1,width),1,(0,width//2),count_include_pad=False))
+    if case=="jpeg":
+        return jpeg(x,setting(30,(75,40,15)))
     if case not in ("sensor","dim","shadow","webcam"):
         raise ValueError(case)
     signal=x.pow(2.2)
     if case=="webcam":
-        signal=F.avg_pool2d(signal,(1,5),1,(0,2),count_include_pad=False)
+        width = setting(5,(3,5,7))
+        signal=F.avg_pool2d(signal,(1,width),1,(0,width//2),count_include_pad=False)
     if case in ("dim","webcam"):
-        signal=signal*draw(.06,.55,.12)
+        signal=signal*draw(.06,.55,setting(.12,(.5,.22,.08)))
     if case=="shadow":
         ramp=torch.linspace(0,1,x.shape[-1])
-        low=draw(.04,.35,.08)
+        low=draw(.04,.35,setting(.08,(.35,.16,.04)))
         signal=signal*(low+(1-low)*ramp)
-    photons=draw(80,450,160)
-    read=draw(1,3,2)
+    sensor_level = level if case in ("sensor","webcam") else None
+    photons=draw(80,450,160 if sensor_level is None else (400,160,80)[sensor_level])
+    read=draw(1,3,2 if sensor_level is None else (1,2,3)[sensor_level])
     noisy=(torch.poisson(signal*photons,generator=g)+read*noise())/photons
     y=quantize(noisy.clamp(0,1).pow(1/2.2))
     if case!="webcam":
         return y
+    return jpeg(y,30 if training else setting(20,(60,30,15)))
+
+
+def jpeg(y,quality):
     frames=[]
     for a in (y.permute(0,2,3,1)*255).round().byte().numpy():
-        ok,b=cv2.imencode(".jpg",a,[cv2.IMWRITE_JPEG_QUALITY,30 if training else 20])
+        ok,b=cv2.imencode(".jpg",a,[cv2.IMWRITE_JPEG_QUALITY,quality])
         if not ok:
             raise ValueError("JPEG encode failed")
         frames.append(cv2.imdecode(b,cv2.IMREAD_COLOR))
@@ -271,11 +282,30 @@ def batch(x,g):
 
 
 CHALLENGES = CASES[1:] + ("resolution",)
+PROBE_CASES = CHALLENGES + ("jpeg",)
 
 
-def siamese_views(x,rng):
+def probe_view(x,case,seed):
+    """Randomly balance three severities within each batch, independent of content."""
+    rng = torch.Generator().manual_seed(seed)
+    levels = torch.randperm(3,generator=rng)[torch.randperm(len(x),generator=rng)%3]
+    out = torch.empty_like(x)
+    for level in range(3):
+        ids = levels==level
+        if not ids.any():
+            continue
+        if case=="resolution":
+            side = (48,32,20)[level]
+            low = F.interpolate(x[ids],(side,side),mode="area")
+            out[ids] = quantize(F.interpolate(low,(64,64),mode="bilinear",align_corners=False))
+        else:
+            out[ids] = corrupt(x[ids],case,rng,level=level)
+    return out,levels
+
+
+def siamese_views(x,rng,*,labeled=False):
     """Original plus four distinct acquisition effects per source."""
-    yield x
+    yield (x,torch.zeros(len(x),dtype=torch.long)) if labeled else x
     choices = torch.rand((len(x),len(CHALLENGES)),generator=rng).argsort(1)[:,:4]
     for column in choices.T:
         view = torch.empty_like(x)
@@ -289,7 +319,7 @@ def siamese_views(x,rng):
                 view[ids] = quantize(F.interpolate(small,(64,64),mode="bilinear",align_corners=False))
             else:
                 view[ids] = corrupt(x[ids],case,rng,training=True)
-        yield view
+        yield (view,column+1) if labeled else view
 
 
 def eye_mask(xy):

@@ -10,10 +10,38 @@ def spatial_code(z):
     return centered/(centered.square().mean((2,3),keepdim=True)+1e-4).sqrt()
 
 
+def probe_features(z):
+    """Identical spatial readout for 16-channel codes and rearranged input pixels."""
+    if z.shape[1:]==(1,28,48):
+        z = nn.functional.pixel_unshuffle(z,4)
+    if z.shape[1:]!=(16,7,12):
+        raise ValueError("Expected eye band or spatial code")
+    flat = z.flatten(2)
+    gram = torch.bmm(flat,flat.transpose(1,2))/flat.shape[2]
+    dx = (z[:,:,:,1:]-z[:,:,:,:-1]).abs().mean((2,3))
+    dy = (z[:,:,1:,:]-z[:,:,:-1,:]).abs().mean((2,3))
+    return torch.cat([gram.flatten(1),dx,dy,z[:,:,:,:6].mean((2,3)),flat.abs().mean(2)],1)
+
+
 def representation_loss(student,teacher,mask):
     """Match corresponding sites while keeping variation across samples at each site."""
     match = ((student-teacher.detach()).square()*(1+mask)).mean()
     return match+diversity_loss(student)
+
+
+def reverse_gradient(x,strength):
+    """Identity in the forward pass, negative scaled gradient in the backward pass."""
+    return x.detach()+(x.detach()-x)*strength
+
+
+def view_dependence(ocular,environment,batch_size):
+    """Penalize shared responses to conditions, removing each source's mean first."""
+    def changes(x):
+        v = x.reshape(-1,batch_size,x.shape[-1])
+        residual = (v-v.mean(0,keepdim=True)).flatten(0,1)
+        return residual/(x.var(0,unbiased=False)+1e-4).sqrt()
+    a,b = changes(ocular),changes(environment)
+    return ((a.T@b)/len(a)).square().mean()
 
 
 def siamese_loss(views):
@@ -25,6 +53,25 @@ def siamese_loss(views):
     # Exact all-pairs mean without materializing the quadratic set of pairs.
     match = (views-consensus).square().mean()*(2*k/(k-1))
     return match+diversity_loss(consensus)
+
+
+def group_dro_loss(views,labels,log_weights,step=.05):
+    """Assign each pair to its degradation, splitting pairs of degradations equally."""
+    k,b = views.shape[:2]
+    center = views.mean(0)
+    energy = (views-center).square().reshape(k,b,-1).mean(2)
+    # Sum of distances from view i to all views = k*energy[i] + sum(energy).
+    clean = (views[1:]-views[:1]).square().reshape(k-1,b,-1).mean(2)
+    risks = (energy[1:]+(energy.sum(0)+clean)/k).flatten().cpu()
+    membership = nn.functional.one_hot(labels.reshape(k,b)[1:].flatten()-1,len(log_weights)).float()
+    counts = membership.sum(0)
+    means = (risks@membership)/counts.clamp_min(1)
+    present = counts>0
+    with torch.no_grad():
+        log_weights.add_(means.detach(),alpha=step)
+        log_weights.sub_(log_weights.logsumexp(0))
+    weights = log_weights.masked_fill(~present,-torch.inf).softmax(0)
+    return (weights*means).sum()+diversity_loss(center).cpu()
 
 
 def diversity_loss(student):
@@ -147,6 +194,106 @@ def group_profile(values,groups):
     means = np.bincount(idx,weights=values)/np.bincount(idx)
     return dict(mean=means.mean(),p10=np.quantile(means,.1),median=np.median(means),
                 p90=np.quantile(means,.9),groups=len(means))
+
+
+def worst_condition(data,groups,cases,candidate="dro"):
+    """Re-select the hardest effect in every paired source bootstrap draw."""
+    _,idx = np.unique(groups,return_inverse=True)
+    counts = np.bincount(idx)
+    draws = np.random.default_rng(935).choice(len(counts),(2000,len(counts)))
+    report,estimates = {},{}
+    for name in ("siamese",candidate):
+        ratios,matching,ratio_draws,match_draws = [],[],[],[]
+        for case in cases:
+            accuracy,same,other = [np.bincount(idx,weights=data[name+"_"+case+suffix])/counts
+                                   for suffix in ("","_pair","_different")]
+            if other.mean()<=0:
+                raise ValueError("No separation between frames")
+            ratios.append(same.mean()/other.mean())
+            matching.append(accuracy.mean())
+            ratio_draws.append(same[draws].mean(1)/other[draws].mean(1))
+            match_draws.append(accuracy[draws].mean(1))
+        report[name] = dict(max_distance=max(ratios),distance_case=cases[np.argmax(ratios)],
+                            min_matching=min(matching),matching_case=cases[np.argmin(matching)])
+        estimates[name] = np.stack([np.max(ratio_draws,axis=0),np.min(match_draws,axis=0)])
+    delta = estimates[candidate]-estimates["siamese"]
+    for key,samples in zip(("max_distance","min_matching"),delta):
+        report[key+"_change_ci"] = np.quantile(samples,[.025,.975]).tolist()
+    return report
+
+
+def paired_motion_report(control,candidate,method="adversarial"):
+    """Compare motion scores and both types of error on corresponding source groups."""
+    groups = control["groups"]
+    if not np.array_equal(groups,candidate["groups"]):
+        raise ValueError("Mismatched movement evaluation groups")
+    report = {}
+    for key in control:
+        if not key.endswith("_hit"):
+            continue
+        prefix = key[:-4]
+        cell = report[prefix] = {}
+        hits = [d[key][0] for d in (control,candidate)]
+        false = [d[prefix+"_false_alarm"][0] for d in (control,candidate)]
+        combined = [(1+h-f)*.5 for h,f in zip(hits,false)]
+        for name,values in (("hit",hits),("false_alarm",false),("score",combined)):
+            stats = paired_summary(*values,groups)
+            stats["siamese"] = stats.pop("control")
+            stats[method] = stats.pop("latent")
+            cell[name] = stats
+        cell["p10"] = {name:group_profile(v,groups)["p10"] for name,v in
+                       zip(("siamese",method),combined)}
+    return report
+
+
+def probe_report(logits,labels,groups,cases,names=("pixels","siamese")):
+    """Marginalize the joint probe over effects or levels before taking argmax."""
+    n,k = len(labels),len(cases)
+    if logits.shape!=(n,2,3*k) or len(groups)!=n or not np.isfinite(logits).all():
+        raise ValueError("Invalid probe scores")
+    effect,level = labels//3,labels%3
+    if not np.array_equal(np.bincount(effect,minlength=k),np.full(k,n//k)) or n%k:
+        raise ValueError("Unbalanced condition coverage")
+    _,idx = np.unique(groups,return_inverse=True)
+    counts = np.bincount(idx)
+    for j in range(k):
+        if not np.array_equal(np.bincount(idx[effect==j],minlength=len(counts))*k,counts):
+            raise ValueError("Missing conditions in a source group")
+    probs = torch.from_numpy(logits).softmax(-1).reshape(n,2,k,3).numpy()
+    effects = probs.sum(-1)
+    pred = effects.argmax(-1)
+    severity = probs.sum(2).argmax(-1)
+    known = probs[np.arange(n),:,effect,:].argmax(-1)
+    def summarize(predicted,target,mask=None):
+        correct = (predicted==target[:,None]).astype(float)
+        selected = np.ones(n,bool) if mask is None else mask
+        stats = paired_summary(*correct[selected].T,groups[selected])
+        stats[names[0]] = stats.pop("control")
+        stats[names[1]] = stats.pop("latent")
+        return stats
+    report = dict(type=summarize(pred,effect),severity=summarize(severity,level),
+                  known_type_severity=summarize(known,level),
+                  joint=summarize(logits.argmax(-1),labels))
+    if cases[-1]=="jpeg":
+        report["original_types"] = summarize(effects[:,:,:-1].argmax(-1),effect,effect<k-1)
+    report["effects"] = {}
+    for j,case in enumerate(cases):
+        mask = effect==j
+        report["effects"][str(case)] = dict(recall=summarize(pred,effect,mask),
+            severity=summarize(known,level,mask),counts=np.bincount(level[mask],minlength=3).tolist())
+    report["type_by_level"] = [summarize(pred,effect,level==j) for j in range(3)]
+    report["order"] = list(map(str,cases))
+    report["confusion"] = {}
+    for j,name in enumerate(names):
+        matrix = np.bincount(k*effect+pred[:,j],weights=1/counts[idx],minlength=k*k).reshape(k,k)
+        shares = matrix/matrix.sum(1,keepdims=True)
+        report["confusion"][name] = shares.tolist()
+        for c,case in enumerate(cases):
+            cell = report["effects"][str(case)]
+            false_rate = (shares[:,c].sum()-shares[c,c])/(k-1)
+            cell.setdefault("false_positive",{})[name] = false_rate
+            cell.setdefault("recall_minus_false_positive",{})[name] = shares[c,c]-false_rate
+    return report
 
 
 def compare_motion(features,pixels,pure=None,siamese=None):

@@ -7,14 +7,149 @@ import torch
 from src.criterion.benchmark import (
     position_loss, grayscale_band, latent_checks, ocular_loss, paired_summary, motion_scores, compare_motion,
     representation_loss, separation_ratios, siamese_loss, diversity_loss, group_profile,
+    probe_report, probe_features, reverse_gradient, paired_motion_report, group_dro_loss, worst_condition,
+    view_dependence,
 )
 from src.preprocessing.clean_process import (
     OUT, batch, corrupt, aligned, CASES, paired_views, local_shift, eye_mask, camera_pair, siamese_views,
+    PROBE_CASES, probe_view,
 )
-from src.upscale.encode_decode import PositionFrames, PositionRestorer, EyeRepresentation, EyeEncoder, eye_input
+from src.upscale.encode_decode import (
+    PositionFrames, PositionRestorer, EyeRepresentation, EyeEncoder, SplitEncoder, eye_input,
+)
 
 
 class RepresentationTests(unittest.TestCase):
+    def test_split_branches_share_trunk_and_preserve_baseline_initialization(self):
+        torch.manual_seed(935)
+        model = SplitEncoder()
+        torch.manual_seed(935)
+        control = EyeEncoder()
+        x = torch.randn(20,1,28,48)
+        eye,env = model.both(x)
+        torch.testing.assert_close(eye,control(x))
+        torch.testing.assert_close(eye,model(x))
+        self.assertEqual(eye.shape,env.shape)
+        env.square().mean().backward()
+        self.assertIsNone(model.net[-1].weight.grad)
+        self.assertGreater(model.net[0].weight.grad.abs().sum(),0)
+        self.assertGreater(model.environment.weight.grad.abs().sum(),0)
+
+    def test_dependence_uses_within_source_variation(self):
+        x = torch.randn(8,12).repeat(5,1)
+        y = torch.randn(40,12,requires_grad=True)
+        self.assertLess(view_dependence(x,y,8).item(),1e-10)
+        z = y.detach().clone().requires_grad_()
+        loss = view_dependence(z,y,8)
+        self.assertGreater(loss.item(),0)
+        loss.backward()
+        for v in (y,z):
+            self.assertTrue(torch.isfinite(v.grad).all())
+            self.assertGreater(v.grad.abs().sum(),0)
+
+    def test_worst_group_can_change_between_models(self):
+        data = {}
+        for model,errors in (("siamese",(.2,.6)),("dro",(.4,.1))):
+            for case,error in zip(("dim","blur"),errors):
+                key = model+"_"+case
+                data[key] = np.full(3,1-error)
+                data[key+"_pair"] = np.full(3,error)
+                data[key+"_different"] = np.ones(3)
+        result = worst_condition(data,["a","a","b"],["dim","blur"])
+        self.assertEqual(result["siamese"]["matching_case"],"blur")
+        self.assertEqual(result["dro"]["distance_case"],"dim")
+        np.testing.assert_allclose(result["max_distance_change_ci"],[-.2,-.2])
+        np.testing.assert_allclose(result["min_matching_change_ci"],[.2,.2])
+
+    def test_uniform_dro_preserves_balanced_siamese_loss_and_gradient(self):
+        features = torch.randn(5,9,3,2,2,requires_grad=True)
+        labels = torch.arange(5)[:,None].expand(5,9)
+        loss = group_dro_loss(features,labels,torch.zeros(4),step=0)
+        baseline = siamese_loss(features)
+        torch.testing.assert_close(loss,baseline)
+        torch.testing.assert_close(torch.autograd.grad(loss,features),torch.autograd.grad(baseline,features))
+
+    def test_dro_increases_hard_condition_and_handles_absent_groups(self):
+        features = torch.zeros(3,4,2,2,2)
+        features[2] = 3
+        features.requires_grad_()
+        labels = torch.tensor([[0]*4,[1]*4,[2]*4])
+        weights = torch.zeros(3)
+        loss = group_dro_loss(features,labels,weights)
+        self.assertGreater(weights[1],weights[0])
+        self.assertFalse(weights.requires_grad)
+        torch.testing.assert_close(weights.exp().sum(),torch.tensor(1.))
+        loss.backward()
+        self.assertTrue(torch.isfinite(features.grad).all())
+        self.assertGreater(features.grad[2].abs().sum(),0)
+
+    def test_reversal_only_affects_encoder(self):
+        features = torch.randn(8,16,7,12,requires_grad=True)
+        head = torch.nn.Linear(320,8)
+        def gradients(x):
+            loss = torch.nn.functional.cross_entropy(head(probe_features(x)),torch.arange(8))
+            return torch.autograd.grad(loss,(features,head.weight,head.bias))
+        original = gradients(features)
+        reversed_features = reverse_gradient(features,.02)
+        torch.testing.assert_close(features,reversed_features)
+        reversed_grads = gradients(reversed_features)
+        torch.testing.assert_close(reversed_grads[0],-.02*original[0])
+        torch.testing.assert_close(reversed_grads[1:],original[1:])
+
+    def test_adversarial_and_baseline_have_same_views(self):
+        x = torch.rand(19,3,64,64)
+        def draw(labeled):
+            return list(siamese_views(x,torch.Generator().manual_seed(529),labeled=labeled))
+        views,labels = zip(*draw(True))
+        torch.testing.assert_close(list(views),draw(False))
+        self.assertTrue((labels[0]==0).all())
+        self.assertTrue((torch.stack(labels).sort(0).values.diff(dim=0)>0).all())
+
+    def test_motion_comparison_penalizes_false_alarms(self):
+        a = dict(groups=np.array(["a","a","b"]),trial_hit=np.ones((1,3)),trial_false_alarm=np.zeros((1,3)))
+        b = dict(a,trial_false_alarm=np.array([[0,0,1]]))
+        report = paired_motion_report(a,b)["trial"]
+        self.assertEqual(report["score"]["change"],-.25)
+        self.assertEqual(report["false_alarm"]["change"],.5)
+        with self.assertRaises(ValueError):
+            paired_motion_report(a,dict(b,groups=b["groups"][::-1]))
+
+    def test_probe_inputs_are_balanced_and_reproducible(self):
+        x = torch.rand(13,3,64,64)
+        for case in PROBE_CASES:
+            first,y = probe_view(x,case,127)
+            torch.testing.assert_close((first,y),probe_view(x,case,127))
+            counts = torch.bincount(y,minlength=3)
+            self.assertLessEqual(int(counts.max()-counts.min()),1)
+            self.assertTrue(((first>=0)&(first<=1)).all())
+
+    def test_probe_readout_has_identical_size_and_order(self):
+        x = torch.rand(4,1,28,48)
+        z = torch.nn.functional.pixel_unshuffle(x,4)
+        self.assertEqual(probe_features(x).shape,(4,320))
+        torch.testing.assert_close(probe_features(x),probe_features(z))
+        torch.testing.assert_close(probe_features(x.flip(0)),probe_features(x).flip(0))
+
+    def test_probe_marginals_and_group_coverage(self):
+        cases = np.array(["sensor","motion","jpeg"])
+        y = np.arange(9)
+        scores = np.zeros((9,2,9),dtype=np.float32)
+        scores[y,0,y] = 12
+        scores[y,1,3*(y//3)+(y+1)%3] = 12
+        groups = np.tile(["a","b","c"],3)
+        report = probe_report(scores,y,groups,cases)
+        self.assertEqual(report["type"]["siamese"],1.)
+        self.assertEqual(report["original_types"]["siamese"],1.)
+        self.assertEqual(report["severity"]["siamese"],0.)
+        self.assertEqual(report["known_type_severity"]["pixels"],1.)
+        self.assertEqual(report["joint"]["change"],-1.)
+        scores[:,1] = 0
+        biased = probe_report(scores,y,groups,cases)["effects"]["sensor"]
+        self.assertEqual(biased["false_positive"]["siamese"],1.)
+        self.assertEqual(biased["recall_minus_false_positive"]["siamese"],0.)
+        with self.assertRaises(ValueError):
+            probe_report(scores,y,np.arange(len(y)),cases)
+
     def test_siamese_symmetry_and_gradients(self):
         z = torch.randn(5,8,16,7,12,requires_grad=True)
         loss = siamese_loss(z)
