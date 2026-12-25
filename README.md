@@ -1,5 +1,9 @@
 # Biometric Fidelity Visual Restoration
 
+## Research question
+
+Can a learned ocular representation preserve physiologically meaningful eye movements while remaining invariant to variations in camera quality, lighting, resolution, and environmental conditions, such that measurement fidelity is consistent across users regardless of their acquisition hardware?
+
 ## Separating eye movement from camera effects
 
 The two-branch encoder made camera effects **easier to identify from eye features**. Compared with the single-branch Siamese encoder, camera classification accuracy rose by 5.27 percentage points on LaPa and 3.48 points on 300-VW. The second branch did not improve detection of small eye-region shifts under severe degradation.
