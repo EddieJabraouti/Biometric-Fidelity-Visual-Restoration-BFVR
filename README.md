@@ -1,92 +1,147 @@
-# Biometric Fidelity Visual Restoration
+﻿# Biometric Fidelity Visual Restoration
 
 ## Research question
 
 Can a learned ocular representation preserve physiologically meaningful eye movements while remaining invariant to variations in camera quality, lighting, resolution, and environmental conditions, such that measurement fidelity is consistent across users regardless of their acquisition hardware?
 
-We use **LaPa** still images to test whether a model can match two copies of the same photograph under different simulated camera conditions. **300-VW** video clips provide a harder test. The model must distinguish one frame from seven others in the same clip, where the face and background can look nearly identical. Both datasets provide facial annotations for locating the eye region.
+We use LaPa still images to compare differently degraded copies of a photograph. The 300-VW videos make matching harder because seven alternatives come from the same clip. Both datasets provide facial annotations for locating the eye region.
 
-## What the experiment tests
+## Current model
 
-Two webcam frames can differ even when the eyes stay still. A change in exposure can darken the iris, and compression can blur the edge of an eyelid. An eye tracker that responds to these changes may report movement where none occurred. Suppressing small changes indiscriminately can also hide genuine movement.
+Our selected model is a **single-branch Siamese encoder with 8× agreement**. In the code it is `siamese_pull8`.
 
-Biometric Fidelity Visual Restoration (BFVR) studies how to distinguish these two sources of variation. An **encoder** converts the image around both eyes into a grid of numbers that describes local visual features. This grid is the **ocular representation**. We want it to stay consistent when only the recording conditions change and to change predictably when the eyes move.
+It takes a 64 × 64 grayscale face and outputs 16 numbers for each of the 7 × 12 grid cells covering the eyes. It has three convolutional layers and 7,368 parameters.
 
-We test whether giving the encoder a separate output for camera conditions helps it keep those conditions out of the ocular representation. We compare two models on the same images.
+For each training photo, the same encoder processes the original and four degraded copies. The loss has two parts:
 
-| Model | What it learns |
-|---|---|
-| Single-branch Siamese encoder (control) | One feature grid that should agree across differently degraded copies of the same frame. |
-| Two-branch encoder | An ocular grid trained for the same agreement and an environmental grid trained to identify the camera effect. |
+- **Agreement, weight 8:** the eye features of all five versions should match.
+- **Diversity, unchanged:** features should vary between photos and should not duplicate each other. Without this, the encoder could give every photo the same output.
 
-If the separation works, a classifier should have more difficulty identifying the camera effect from the two-branch model’s ocular grid than from the control. The ocular grid should still distinguish different frames and detect small movements. We test these requirements separately using simulated camera effects and known shifts of eye-region patches. The shifts let us measure sensitivity without assuming the datasets contain accurate gaze labels.
+The baseline below is the same encoder with an agreement weight of 1.
 
-## How the encoders learn
+| Dataset | Model | Relative distance ↓ | Frame matching ↑ | 1 px eye shift detection ↑ |
+|---|---|---:|---:|---:|
+| LaPa | Baseline | 0.080 | 99.8% | **91.1%** |
+| LaPa | **Selected** | **0.046** | 99.8% | 87.9% |
+| 300-VW | Baseline | 0.170 | 92.5% | **88.9%** |
+| 300-VW | **Selected** | **0.125** | 92.8% | 85.2% |
 
-Dataset annotations define a 64 × 64 face crop. From each crop we take a normalized 28 × 48 grayscale strip covering both eyes. Each training example contains the original view and four copies with different simulated camera effects. We sample four of seven effects without replacement. These include Gaussian noise, sensor noise, dim exposure, side shadow, horizontal blur, resolution loss and a webcam simulation combining low light, blur, sensor noise and JPEG compression.
+Relative distance is how far degradation moves a frame's features, divided by the distance to other frames. Eye shift detection uses moderate degradation. LaPa results average three training runs and 300-VW results average two, so the baseline differs slightly from the single-run tables below.
 
-“Siamese” means the same encoder processes every view with the same weights. Both models start with identical ocular weights and see the same training views. Each grid has 7 rows and 12 columns, with 16 features per location. In the two-branch model, the first two convolutional layers feed both outputs.
+**Why we chose it:** it is the best balance we found between ignoring degradation and keeping eye detail.
 
-- **Ocular objective for both models.** The loss averages squared differences at corresponding channels and grid positions across all ten view pairs. Variance and covariance penalties discourage identical outputs across frames and redundant channels.
-- **Environmental branch.** A classifier predicts which of the seven effects was applied or whether the view was unchanged.
-- **Separation penalty.** For each of 320 statistics per branch, the model subtracts the frame’s five-view mean and divides by the statistic’s batch standard deviation. It penalizes squared cross-covariance between branches when both respond to the same change in camera conditions.
+- It has a lower relative distance than every JEPA version we tested. Those models predict clean features from degraded or covered eyes.
+- One model scored slightly lower on LaPa (0.042): the baseline without the penalty on duplicate features. We rejected it because it lost more eye detail. Its 1 px shift detection was 84.3% on LaPa, and its frame matching on 300-VW was 88.3% (one training run).
 
-The two-branch loss adds 0.02 times classification cross-entropy and 0.5 times the separation penalty to the ocular loss. Neither model trains on landmark coordinates or synthetic eye movements.
+**What it does not solve:**
 
-We trained both models separately on LaPa still images and 300-VW video frames. Training uses 18,086 LaPa faces for four epochs and 95,192 video frames for one epoch. Evaluation covers 1,122 LaPa faces in 1,090 source groups and 121,278 frames from 64 held-out 300-VW clips. Results weight each source group or clip equally. Paired 95% intervals use 2,000 group bootstrap samples.
+- It detects small eye shifts less often than the baseline, by 3 to 4 percentage points.
+- On LaPa, webcam degradation, dim light and shadow each change the features more than a 4 px eye shift does.
+- The weight of 8 was the highest we tried, in a sweep with one training run. A better value may exist.
+- All degradations and eye shifts are simulated. We have not tested it across real cameras.
 
-## Can a classifier identify the camera effect from eye features?
+To train it on LaPa:
 
-We held the encoder weights fixed and trained a new classifier on each output using only training observations. Each classifier predicts eight effects at three severity levels. The eighth effect is JPEG compression alone. The seven-way test excludes standalone JPEG from the queries and possible answers. Severity accuracy combines probabilities across all eight effects.
+```
+python -m src.upscale.predict_clean train --dataset lapa --arms siamese_pull8 --seeds 0 1 2
+```
 
-| Classification task | Chance | Siamese control | Ocular branch | Environmental branch |
-|---|---:|---:|---:|---:|
-| LaPa camera effect | 14.29% | 45.57% | 50.84% | 77.09% |
-| 300-VW camera effect | 14.29% | 42.52% | 45.99% | 68.04% |
-| LaPa severity | 33.33% | 49.91% | 50.63% | 68.31% |
-| 300-VW severity | 33.33% | 44.96% | 46.77% | 60.52% |
+## Does full-face context stabilize the representation of the eyes?
 
-The environmental branch gave the highest classification accuracy. The ocular branch also exposed more camera information than the control. The 95% intervals for the increase in seven-way accuracy were 4.22 to 6.34 percentage points on LaPa and 2.58 to 4.34 points on 300-VW.
+The immediate objective is a consistent latent representation of the same frame across camera conditions. Shadows and exposure changes extend beyond the eyes. A model that sees the rest of the face may use those patterns to distinguish a lighting change from a change in ocular appearance.
 
-## Can the encoder recognize the same frame under different conditions?
+An encoder converts a grayscale image into a grid of local features. This grid is the latent representation. Each cell contains 16 values. We test two architectures under three training conditions. The input determines what the encoder sees. The objective determines which cells must agree across different versions of the same frame.
 
-An encoder could ignore camera effects by returning the same grid for every frame. To rule this out, we give each degraded image eight candidate matches from the same LaPa image batch or video clip. The correct frame must have the smallest mean squared feature distance. Ties fail.
+| Training condition | Input | Grid used for consistency and diversity losses |
+|---|---|---|
+| Eye-only control | 28 × 48 strip containing both eyes | All 7 × 12 cells |
+| Full-face objective | 64 × 64 face | All 16 × 16 cells |
+| Eye-focused objective | 64 × 64 face | The 7 × 12 cells centered over the eye strip |
 
-The **two noisy views** test applies different effects to the query and its match. The **all seven effects** test uses the unmodified original as the match, holds the seven alternatives fixed and counts a frame as correct only if it passes every effect.
+The face input retains the original eye resolution. The encoder samples one grid location every four pixels. The eye strip spans face rows 10–37 and columns 8–55. Its corresponding full-face grid cells are centered at rows 12–36 and columns 8–52 in four-pixel steps. Convolutions and normalization still allow surrounding pixels to influence these cells. The full-face grid starts two pixels lower within the eye strip than the eye-only grid.
 
-| Test | Siamese control | Ocular branch | Environmental branch |
-|---|---:|---:|---:|
-| LaPa, two noisy views | 99.63% | 99.72% | 99.08% |
-| 300-VW, two noisy views | 89.27% | 89.15% | 73.25% |
-| 300-VW, all seven effects | 97.25% | 97.30% | — |
-| Same test, 10th percentile across clips | 90.33% | 91.18% | — |
-| 300-VW, combined webcam effect | 97.88% | 97.94% | — |
+### What Siamese means here
 
-The environmental branch matched 73.25% of video frames across noisy views against 12.50% chance. It retained substantial information about the source frame. The ocular branch gained 0.05 percentage points on the all-effects test (95% interval −0.005 to +0.107). The combined webcam effect was the hardest condition for both ocular encoders.
+“Siamese” refers to the shared weights in the architecture described by [Bromley et al. (1993)](https://proceedings.neurips.cc/paper_files/paper/1993/hash/288cc0ff022877bd3df94bc9360b9c5d-Abstract.html). We apply the same encoder to the original frame and four degraded copies. A dim copy and a blurred copy show the same eyes at the same instant, so we want their features to agree at each corresponding grid cell.
 
-## Can the encoder distinguish movement from noise?
+The classic [contrastive loss of Hadsell, Chopra and LeCun (2006), Section 2.1](https://www.cs.toronto.edu/~hinton/csc2535/readings/hadsell-chopra-lecun-06-1.pdf#page=2) pulls matching pairs together and pushes nonmatching pairs apart until they reach a minimum distance.
 
-An encoder can match frames using eyebrows or skin texture while missing small eye movements. To test local sensitivity, we use the annotated eye outlines to locate one patch per eye. We shift both patches horizontally by 0.5, 1, 2 or 4 pixels on the 64 px crop while keeping the surrounding face fixed. For each displacement, the unmodified frame supplies reference changes for left and right movement at that exact distance.
+Our loss follows the **[VICReg](https://arxiv.org/abs/2105.04906)** approach with five views and no negative pairs. We minimize the mean squared difference between corresponding features across all ten pairs of views. The original carries the same weight as each degraded copy.
 
-The model compares the noisy feature change with the left, right and zero-motion references. A hit requires the correct direction to beat both alternatives. A false alarm occurs when either direction beats zero on two independently degraded copies of a stationary frame. The score averages the hit rate and the percentage of stationary trials correctly classified as stationary. Always predicting stationary scores 50%.
+An encoder could achieve perfect agreement by returning the same grid for every frame. To discourage this, we average the five grids for each frame and penalize low variation across frames. A separate covariance penalty discourages feature channels from carrying redundant information.
 
-| Degradation | Intensity multiplier | Horizontal blur width | Noise SD on a 0–255 scale |
+### What each model predicts
+
+**Single-branch Siamese encoder.** The encoder produces one feature grid and trains with the consistency and diversity losses above.
+
+**Two-branch Siamese encoder.** Two shared convolutional layers feed an ocular grid and an environmental grid. During training, a classifier attached to the environmental grid predicts one of eight labels, either unchanged or one of the seven effects below. It does not predict severity. The saved encoder produces feature grids. The classifier is discarded after training.
+
+The two-branch objective adds 0.02 times the classification loss and 0.5 times a separation penalty. For each branch, we subtract each frame’s five-view mean from 320 spatial and channel statistics. The penalty measures squared cross-covariance between the standardized changes in both branches. The eye-focused variant uses the eye cells for the ocular statistics and the entire grid for the environmental statistics.
+
+### Data and evaluation
+
+For each frame we sample four effects without replacement from Gaussian noise, sensor noise, dim exposure, side shadow, horizontal blur, resolution loss and a webcam simulation combining blur, dim exposure, sensor noise and JPEG compression. All variants share the initial ocular weights, batches, simulated views, optimizer schedule and training duration. No model trains on landmark targets or synthetic eye movements.
+
+| Dataset | Training | Evaluation | Equal weighting |
+|---|---:|---:|---|
+| LaPa | 18,086 faces, four epochs | 1,122 faces | 1,090 source groups |
+| 300-VW | 95,192 frames from 50 clips, one epoch | 121,278 frames | 64 clips |
+
+### Primary test of latent consistency
+
+We apply all seven simulated effects separately to every evaluation frame. For each of the 21 possible pairs, we compute the mean squared difference between corresponding feature values. We call this **drift**. A lower value means that changing the camera condition moved the representation less. There is no classifier or movement label in this test.
+
+The primary comparison uses the same number of eye cells for all models. We also measure the entire grid for full-face inputs. A whole-grid result can reflect the cheeks, nose and background as well as the eyes.
+
+An encoder that returns a constant grid would have zero drift. To check that different frames remain distinguishable, we use a second test with two different simulated effects per frame. We divide mean same-frame distance by mean distance to seven other frames from the same clip or image batch. This relative distance also controls for uniform changes in feature scale. Lower is better.
+
+| LaPa encoder | Input | Training objective | Mean drift | Hardest pair | Relative distance |
+|---|---|---|---:|---:|---:|
+| Single branch | Eye strip | Eyes | 0.1513 | 0.3160 | 0.0887 |
+| Single branch | Full face | Full face | 0.1446 | 0.2926 | 0.0829 |
+| Single branch | Full face | Eyes | 0.1393 | 0.2845 | 0.0799 |
+| Two branches | Eye strip | Eyes | 0.1528 | 0.3204 | 0.0898 |
+| Two branches | Full face | Full face | 0.1439 | 0.2931 | 0.0840 |
+| Two branches | Full face | Eyes | 0.1385 | 0.2895 | 0.0814 |
+
+On LaPa, side shadow versus combined webcam degradation produced the largest mean drift in every model. With the face input held fixed, restricting the objective to the eyes reduced average eye-cell drift by 3.6% for the single-branch model and 3.8% for the two-branch model.
+
+## Secondary diagnostics
+
+**Frame matching.** A degraded frame must match a differently degraded version of itself more closely than seven other frames. We use mean squared feature distance. Ties fail. Chance is 12.5%.
+
+**Local movement.** We shift two tapered patches around the eyes horizontally by 0.5, 1, 2 or 4 pixels while keeping the surrounding face fixed. The frozen encoder converts each frame to a feature grid. We subtract the first grid from the second and compare that change with three references from the unperturbed source frame. The references are a left shift and a right shift at the known displacement, and zero change. A fixed rule selects the reference with the smallest mean squared distance. No movement classifier is trained.
+
+A hit requires the correct direction to beat both alternatives. A false alarm occurs when a movement reference wins on independently degraded copies of a stationary frame. The score averages the hit rate and the stationary rejection rate. A score below 50% means the rule makes more false alarms per stationary trial than correct direction calls per movement trial. It does not establish how much motion information a trained classifier could recover from the same grids.
+
+| Degradation | Intensity multiplier | Horizontal blur width | Noise standard deviation on a 0–255 scale |
 |---|---:|---:|---:|
 | Mild | 0.80 | 1 px | 2 |
 | Moderate | 0.45 | 3 px | 5 |
 | Severe | 0.18 | 5 px | 9 |
 
-| 300-VW, 1 px shift | Encoder | Hit rate | False alarms | Score |
-|---|---|---:|---:|---:|
-| Moderate | Siamese control | 90.79% | 10.76% | 90.01% |
-| Moderate | Ocular branch | 90.33% | 10.75% | 89.79% |
-| Severe | Siamese control | 57.27% | 61.22% | 48.02% |
-| Severe | Ocular branch | 56.60% | 60.88% | 47.86% |
+**Camera information.** We freeze the encoders and train new classifiers on training images only. They predict eight effects at three severity levels each. Standalone JPEG is the extra effect. The seven-way test excludes standalone JPEG queries and candidates. These evaluation classifiers are separate from the training classifier that distinguishes seven effects and the unchanged image.
 
-Under severe video degradation, the ocular branch reduced false alarms by 0.34 points but reduced the hit rate by 0.68 points. The score fell by 0.17 points (95% interval 0.06 to 0.28). On LaPa the 1 px score changed from 91.84% to 91.83% under moderate degradation and from 50.35% to 50.50% under severe degradation.
+| Test | Reference score | Interpretation |
+|---|---:|---|
+| Identify the camera effect | 14.29% for uniform guessing across seven effects | Lower accuracy on ocular features means less recoverable camera information. Higher accuracy on the environmental branch means it is learning the effect. |
+| Identify the severity | 33.33% for uniform guessing across three levels | Accuracy measures whether the classifier detects the strength of the effect. |
+| Match the frame | 12.50% for uniform guessing across eight candidates | Higher accuracy means more information about the source frame survives. |
+| Detect local movement | 50% for always predicting stationary, 33.33% for uniform guessing among three choices | Higher scores require both correct movement calls and rejection of noise. |
 
-## Interpretation
+Paired 95% intervals resample source groups or clips 2,000 times. These exploratory comparisons use one training seed and previously evaluated splits. Identity separation is unverified. The patches include skin and eyelids, and the movement test supplies the true displacement magnitude. These measurements cannot establish gaze accuracy or equal performance across real cameras.
 
-The extra branch learned to identify camera effects, but the ocular features also made those effects easier to identify. Classification accuracy rose by 5.27 percentage points on LaPa and 3.48 points on 300-VW. Neither model beat the 50% stationary-only score for 1 px shifts under severe video degradation.
+### LaPa diagnostics
 
-The shifted patches include eyelids and skin, and the test supplies the true displacement magnitude. Establishing gaze accuracy across devices would require recording the same eye movements on different cameras against an independent reference. The intervals reflect one training seed and repeated use of the evaluation splits. Participant identity separation is unverified.
+Each row uses only the 7 × 12 eye cells at evaluation. Camera accuracy measures how often a new classifier identifies the simulated effect from these cells (14.29% chance). The movement scores use 1 px shifts.
+
+| Encoder | Input | Training objective | Camera accuracy | Moderate score | Severe score |
+|---|---|---|---:|---:|---:|
+| Single branch | Eye strip | Eyes | 45.57% | 91.84% | 50.35% |
+| Single branch | Full face | Full face | 43.46% | 91.33% | 49.04% |
+| Single branch | Full face | Eyes | 44.50% | 90.67% | 50.37% |
+| Two branches | Eye strip | Eyes | 50.84% | 91.83% | 50.50% |
+| Two branches | Full face | Full face | 46.86% | 91.54% | 51.02% |
+| Two branches | Full face | Eyes | 47.85% | 91.17% | 50.08% |
+
+All four full-face variants matched 100% of frames using the entire grid and 99.82% using the eye cells. The classifier identified the camera effect from the environmental branch on 82.52% of trials with the full-face objective and 84.71% with the eye-focused objective. The eye-only control reached 77.09%.

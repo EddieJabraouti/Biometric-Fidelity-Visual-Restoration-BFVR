@@ -8,7 +8,7 @@ from src.criterion.benchmark import (
     position_loss, grayscale_band, latent_checks, ocular_loss, paired_summary, motion_scores, compare_motion,
     representation_loss, separation_ratios, siamese_loss, diversity_loss, group_profile,
     probe_report, probe_features, reverse_gradient, paired_motion_report, group_dro_loss, worst_condition,
-    view_dependence,
+    view_dependence, within_frame_distances,
 )
 from src.preprocessing.clean_process import (
     OUT, batch, corrupt, aligned, CASES, paired_views, local_shift, eye_mask, camera_pair, siamese_views,
@@ -16,10 +16,45 @@ from src.preprocessing.clean_process import (
 )
 from src.upscale.encode_decode import (
     PositionFrames, PositionRestorer, EyeRepresentation, EyeEncoder, SplitEncoder, eye_input,
+    eye_cells, face_readouts,
 )
 
 
 class RepresentationTests(unittest.TestCase):
+    def test_within_frame_pairs_all_conditions(self):
+        views = torch.randn(7,5,16,7,12).transpose(0,1)
+        expected = torch.stack([(views[:,i]-views[:,j]).square().flatten(1).mean(1)
+                                for i in range(7) for j in range(i+1,7)],1)
+        torch.testing.assert_close(within_frame_distances(views),expected)
+        repeated = views[:,:1].expand_as(views)
+        torch.testing.assert_close(within_frame_distances(repeated),torch.zeros_like(expected))
+
+    def test_eye_cells_match_stride_four_centers(self):
+        maps = torch.randn(5,3,16,16,16,requires_grad=True)
+        eyes = eye_cells(maps)
+        self.assertEqual(eyes.shape,(5,3,16,7,12))
+        siamese_loss(eyes).backward()
+        centers = torch.arange(16)*4
+        expected = ((centers>=10)&(centers<38))[:,None] & ((centers>=8)&(centers<56))[None,:]
+        torch.testing.assert_close(maps.grad.abs().sum((0,1,2))>0,expected)
+        with self.assertRaises(ValueError):
+            eye_cells(eyes)
+
+    def test_full_face_keeps_context_and_both_readouts(self):
+        x = torch.rand(3,3,64,64)
+        changed = x.clone()
+        changed[:,:,48:] = 0
+        torch.testing.assert_close(eye_input(x),eye_input(changed))
+        face = eye_input(x,full=True)
+        self.assertFalse(torch.equal(face,eye_input(changed,full=True)))
+        for model in (EyeEncoder(),SplitEncoder()):
+            whole,eyes = face_readouts([model],face)
+            self.assertEqual(whole.shape,(3,16,16,16))
+            torch.testing.assert_close(eyes,eye_cells(whole))
+            self.assertEqual(probe_features(whole).shape,probe_features(eyes).shape)
+            if isinstance(model,SplitEncoder):
+                torch.testing.assert_close(whole,model.both(face)[0])
+
     def test_split_branches_share_trunk_and_preserve_baseline_initialization(self):
         torch.manual_seed(935)
         model = SplitEncoder()

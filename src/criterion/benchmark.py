@@ -14,13 +14,13 @@ def probe_features(z):
     """Identical spatial readout for 16-channel codes and rearranged input pixels."""
     if z.shape[1:]==(1,28,48):
         z = nn.functional.pixel_unshuffle(z,4)
-    if z.shape[1:]!=(16,7,12):
+    if z.shape[1:] not in ((16,7,12),(16,16,16)):
         raise ValueError("Expected eye band or spatial code")
     flat = z.flatten(2)
     gram = torch.bmm(flat,flat.transpose(1,2))/flat.shape[2]
     dx = (z[:,:,:,1:]-z[:,:,:,:-1]).abs().mean((2,3))
     dy = (z[:,:,1:,:]-z[:,:,:-1,:]).abs().mean((2,3))
-    return torch.cat([gram.flatten(1),dx,dy,z[:,:,:,:6].mean((2,3)),flat.abs().mean(2)],1)
+    return torch.cat([gram.flatten(1),dx,dy,z[:,:,:,:z.shape[-1]//2].mean((2,3)),flat.abs().mean(2)],1)
 
 
 def representation_loss(student,teacher,mask):
@@ -44,7 +44,7 @@ def view_dependence(ocular,environment,batch_size):
     return ((a.T@b)/len(a)).square().mean()
 
 
-def siamese_loss(views):
+def siamese_loss(views,variance=2.,covariance=.05):
     """Mean pairwise spatial MSE plus diversity across source observations."""
     k = len(views)
     if k<2:
@@ -52,7 +52,7 @@ def siamese_loss(views):
     consensus = views.mean(0)
     # Exact all-pairs mean without materializing the quadratic set of pairs.
     match = (views-consensus).square().mean()*(2*k/(k-1))
-    return match+diversity_loss(consensus)
+    return match+diversity_loss(consensus,variance,covariance)
 
 
 def group_dro_loss(views,labels,log_weights,step=.05):
@@ -74,7 +74,7 @@ def group_dro_loss(views,labels,log_weights,step=.05):
     return (weights*means).sum()+diversity_loss(center).cpu()
 
 
-def diversity_loss(student):
+def diversity_loss(student,variance_weight=2.,covariance_weight=.05):
     centered = student-student.mean(0,keepdim=True)
     std = (centered.square().mean(0)+1e-4).sqrt()
     variance = torch.relu(.8-std).mean()
@@ -82,7 +82,7 @@ def diversity_loss(student):
     flat = centered.permute(0,2,3,1).reshape(-1,channels)
     cov = (flat.T@flat)/len(flat)
     off = cov*(1-torch.eye(channels)).to(student)
-    return 2*variance+.05*off.square().sum()/channels
+    return variance_weight*variance+covariance_weight*off.square().sum()/channels
 
 
 def ocular_loss(prediction,detail,student=None,teacher=None,mask=None):
@@ -114,6 +114,17 @@ def position_loss(output,original,detail):
 
 def mse(x,y):
     return (x-y).square().flatten(1).mean(1)
+
+
+def within_frame_distances(features):
+    """All distinct view pairs per frame, without expanding pairs of feature grids."""
+    n,k = features.shape[:2]
+    flat = features.reshape(n,k,-1)
+    centered = flat-flat.mean(1,keepdim=True)
+    gram = torch.bmm(centered,centered.transpose(1,2))/flat.shape[-1]
+    norm = gram.diagonal(dim1=1,dim2=2)
+    i,j = torch.triu_indices(k,k,offset=1)
+    return (norm[:,i]+norm[:,j]-2*gram[:,i,j]).clamp_min(0)
 
 
 def match_candidates(a,b):
@@ -222,7 +233,7 @@ def worst_condition(data,groups,cases,candidate="dro"):
     return report
 
 
-def paired_motion_report(control,candidate,method="adversarial"):
+def paired_motion_report(control,candidate,method="adversarial",baseline="siamese"):
     """Compare motion scores and both types of error on corresponding source groups."""
     groups = control["groups"]
     if not np.array_equal(groups,candidate["groups"]):
@@ -238,11 +249,11 @@ def paired_motion_report(control,candidate,method="adversarial"):
         combined = [(1+h-f)*.5 for h,f in zip(hits,false)]
         for name,values in (("hit",hits),("false_alarm",false),("score",combined)):
             stats = paired_summary(*values,groups)
-            stats["siamese"] = stats.pop("control")
+            stats[baseline] = stats.pop("control")
             stats[method] = stats.pop("latent")
             cell[name] = stats
         cell["p10"] = {name:group_profile(v,groups)["p10"] for name,v in
-                       zip(("siamese",method),combined)}
+                       zip((baseline,method),combined)}
     return report
 
 
