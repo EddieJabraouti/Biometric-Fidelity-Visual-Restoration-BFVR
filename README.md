@@ -1,4 +1,4 @@
-﻿# Biometric Fidelity Visual Restoration
+# Biometric Fidelity Visual Restoration
 
 ## Research question
 
@@ -31,7 +31,7 @@ Relative distance is how far degradation moves a frame's features, divided by th
 **Why we chose it:** it is the best balance we found between ignoring degradation and keeping eye detail.
 
 - It has a lower relative distance than every JEPA version we tested. Those models predict clean features from degraded or covered eyes.
-- One model scored slightly lower on LaPa (0.042): the baseline without the penalty on duplicate features. We rejected it because it lost more eye detail. Its 1 px shift detection was 84.3% on LaPa, and its frame matching on 300-VW was 88.3% (one training run).
+- One model scored slightly lower on LaPa (0.042): the agreement-weight-1 baseline without the covariance penalty. We rejected it because it lost more eye detail. Its 1 px shift detection was 84.3% on LaPa, and its frame matching on 300-VW was 88.3% (one training run).
 
 **What it does not solve:**
 
@@ -45,6 +45,14 @@ To train it on LaPa:
 ```
 python -m src.upscale.predict_clean train --dataset lapa --arms siamese_pull8 --seeds 0 1 2
 ```
+
+### Covariance ablation at weight 8
+
+We also compared the selected weight-8 encoder with a covariance-free version using three matched LaPa seeds and all 1,122 eligible test faces. Removing only the covariance penalty reduced mean drift from 0.0678 to 0.0600, relative distance from 0.0462 to 0.0372, and camera-effect accuracy from 38.2% to 36.0%. Drift fell for all 21 simulated effect pairs. However, the 1 px movement score under moderate degradation fell from 87.9% to 83.8%, and the geometry diagnostic showed that selectivity for genuine eye shifts over degradation did not improve. The covariance term therefore still trades invariance for movement sensitivity at the selected agreement strength. No 300-VW run was made for this follow-up. See [the covariance ablation](docs/COVARIANCE_ABLATION.md) for all effect pairs, geometry results and reproduction commands.
+
+### Ocular-latent teacher distillation
+
+We tested whether a frozen teacher can supply a clean ocular target. The teacher is `siamese_pull8_cov0`, applied to the clean full face; its eye-cell latent (7 × 12 × 16) is the target. A JEPA student uses the same `EyeEncoder` plus a small predictor, sees a degraded full face, and learns to reproduce that clean latent. On one LaPa seed, student teacher-target error rose from 0.0262 clean to 0.0793 under dim and 0.1006 under webcam stress, and student drift (0.0578) matched the teacher's (0.0600). However, the student's eye-shift selectivity was only 0.304: degradation changed its latent far more than a 1 px eye movement. Distilling the best-invariant encoder therefore reproduces its movement-insensitivity tradeoff. See [ocular latent distillation](docs/OCULAR_LATENT_TEACHER.md) for the objective, metrics and limitations.
 
 ## Does full-face context stabilize the representation of the eyes?
 
